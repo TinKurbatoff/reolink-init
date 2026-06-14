@@ -7,8 +7,8 @@ A factory-fresh Reolink camera (e.g. **RLC-510WA** on recent firmware) ships
 *uninitialized*: the `admin` user has a blank password and every service port
 (HTTP/HTTPS/RTSP/RTMP/ONVIF) is disabled, so only TCP **9000** — the proprietary
 "Baichuan" protocol is open. The official apps use port 9000 to set the first
-password and turn on the normal ports. These tools do the same thing over the
-reverse-engineered protocol and the standard HTTP CGI API.
+password and turn on the normal ports. These tools do the same thing over the camera's
+native protocol and the standard HTTP CGI API.
 
 ## Why did I do this?
 
@@ -228,6 +228,6 @@ Proprietary TCP/UDP protocol on port **9000**. The reference impl is `reolink_ai
 ## Credits
 
 - [`reolink_aio`](https://github.com/starkillerOG/reolink_aio) — Baichuan + HTTP API library
-- [`neolink`](https://github.com/thirtythreeforty/neolink) — Baichuan reverse engineering & Wireshark dissector
+- [`neolink`](https://github.com/thirtythreeforty/neolink) — Baichuan Wireshark dissector
 
 ❤️
