@@ -1,21 +1,22 @@
 # reolink-init
 
-Initialize and configure Reolink cameras **without any Reolink-made software** —
+Initialise and configure Reolink cameras **without any Reolink-made software** —
 no mobile app, no desktop client, no cloud account.
 
 A factory-fresh Reolink camera (e.g. **RLC-510WA** on recent firmware) ships
 *uninitialized*: the `admin` user has a blank password and every service port
 (HTTP/HTTPS/RTSP/RTMP/ONVIF) is disabled, so only TCP **9000** — the proprietary
-"Baichuan" protocol — is open. The official apps use port 9000 to set the first
+"Baichuan" protocol is open. The official apps use port 9000 to set the first
 password and turn on the normal ports. These tools do the same thing over the
 reverse-engineered protocol and the standard HTTP CGI API.
 
-## Why
+## Why did I do this?
 
 Recent "no default password" laws (e.g. California SB-327, UK PSTI Act) require
-the camera to ship with no usable credential until a human sets one. The vendor's
-implementation is to keep everything but port 9000 closed until initialized —
-which normally forces you through their app. You don't need it.
+the camera to ship with no usable credentials until a human sets one. The vendor's
+implementation is to keep everything but port 9000 closed until initialised —
+which normally forces users through their app. That is fine; however, the use of 
+proprietary apps may not be desired or impractical, for example, in a pure CLI Linux environment.  
 
 ## Contents
 
@@ -30,31 +31,29 @@ adds the camera-init commands on top.
 
 ## Install
 
-```bash
-python3 -m venv .venv
-.venv/bin/pip install reolink-aio loguru rich requests
-```
+Using a Python environment like "venv" is recommended.
 
-(All examples below use `.venv/bin/python`.)
+```bash
+pip install reolink-aio loguru rich requests
+```
 
 ## Configuration (`.env`)
 
-To avoid repeating the IP and password, copy `.env.sample` to `.env` and fill it
-in:
+To avoid repeating/exposing the IP and password, copy `.env.sample` to `.env` and fill it in:
 
 ```bash
 cp .env.sample .env
 # then edit: REOLINK_IP, REOLINK_USER, REOLINK_PASSWORD
 ```
 
-Both tools load `.env` automatically. Any value is used **only when the matching
+Both tools automatically load `.env`. Any value is used **only when the matching
 argument is omitted** — an explicit CLI argument (or a real environment variable)
-always wins. So with `.env` set you can run:
+always wins. So with `.env` set, you can run:
 
 ```bash
-.venv/bin/python baichuan_init.py probe                  # IP + password from .env
-.venv/bin/python reolink_wifi_setup.py --scan            # IP + password from .env
-.venv/bin/python baichuan_init.py set-password 'NewPass' # IP from .env
+python baichuan_init.py probe                  # IP + password from .env
+python reolink_wifi_setup.py --scan            # IP + password from .env
+python baichuan_init.py set-password 'NewPass' # IP from .env
 ```
 
 `.env` is gitignored (it holds your password); `.env.sample` is committed.
@@ -79,7 +78,7 @@ Global options:
 ### `probe` — read-only state dump (changes nothing)
 
 ```bash
-.venv/bin/python baichuan_init.py 192.168.1.60 probe
+python baichuan_init.py 192.168.1.60 probe
 ```
 
 Logs in and prints device info (cmd 80), users (cmd 58) and port state (cmd 37).
@@ -89,46 +88,40 @@ Use this first to confirm the camera is reachable and that blank-password login 
 
 ```bash
 # default: http https rtsp onvif
-.venv/bin/python baichuan_init.py 192.168.1.60 enable
+python baichuan_init.py 192.168.1.60 enable
 
 # specific ports
-.venv/bin/python baichuan_init.py 192.168.1.60 enable --ports http rtsp onvif
+python baichuan_init.py 192.168.1.60 enable --ports http rtsp onvif
 ```
 
-Port choices: `http https rtmp rtsp onvif`. After HTTP is enabled the camera's web
-server takes a few seconds to start listening on :80.
+Port choices: `http https rtmp rtsp onvif`. After HTTP is enabled, the camera's web server takes a few seconds to start listening on port 80.
 
 ### `set-password` — set the admin password
 
 ```bash
-.venv/bin/python baichuan_init.py 192.168.1.60 set-password 'MyNewPass123'
+python baichuan_init.py 192.168.1.60 set-password 'MyNewPass123'
 ```
 
 Enables HTTP (cmd 36) and then sets the password over the **verified** HTTP
-`ModifyUser` CGI (`newPassword`/`oldPassword`), confirming the change with a
-fresh login. The pure-Baichuan **cmd 59** user-write is reverse-engineered but is
-a **silent no-op** on tested firmware (the camera returns `rspCode 200` but the
-password does not change), so it is not used here; its payload remains in
-`build_set_password_xml()` for experimentation via the `raw` subcommand.
+`ModifyUser` CGI (`newPassword`/`oldPassword`), confirming the change with a fresh login. 
+The pure-Baichuan **cmd 59** user-write is a **silent no-op** on tested firmware (the camera returns `rspCode 200` but the
+password does not change), so it is not used here anymore; its payload remains in `build_set_password_xml()` for experimentation via the `raw` subcommand.
 
-> ℹ️ A `ModifyUser` with a plain `password` field is likewise accepted (rspCode
-> 200) but silently ignored — the change **must** use `newPassword`+`oldPassword`.
+A `ModifyUser` with a plain `password` field is likewise accepted (rspCode 200) but silently ignored — the change **must** use `newPassword`+`oldPassword`.
 
 ### `init` — all-in-one
 
 ```bash
-.venv/bin/python baichuan_init.py 192.168.1.60 init 'MyNewPass123'
+python baichuan_init.py 192.168.1.60 init 'MyNewPass123'
 ```
 
-Enables HTTP, sets the password over HTTP (verified), then re-logs-in over
-Baichuan with the new password and enables the default service ports.
+Enables HTTP, sets the password via HTTP (verified), then re-logs in via Baichuan with the new password, and enables the default service ports.
 
-### `raw` — send an arbitrary command (for experimentation)
+### `raw` — send an arbitrary command (for further experimentation)
 
 ```bash
-.venv/bin/python baichuan_init.py 192.168.1.60 raw --cmd-id 80
-.venv/bin/python baichuan_init.py 192.168.1.60 raw --cmd-id 59 \
-    --body-file mybody.xml -p 'currentpass'
+python baichuan_init.py 192.168.1.60 raw --cmd-id 80
+python baichuan_init.py 192.168.1.60 raw --cmd-id 59  --body-file mybody.xml -p 'currentpass'
 ```
 
 Useful for replaying a body reconstructed from a packet capture.
@@ -149,39 +142,36 @@ python reolink_wifi_setup.py <IP> [-u USER] [-p PASSWORD] <flags>
 ### Set the admin password (recommended path)
 
 ```bash
-.venv/bin/python reolink_wifi_setup.py 192.168.1.60 -p '' --set-admin-password
+python reolink_wifi_setup.py 192.168.1.60 -p '' --set-admin-password
 ```
 
-Prompts twice for the new password (kept out of your shell history). Or non-interactively:
+Prompt twice for the new password (to keep it out of your shell history). Or non-interactively:
 
 ```bash
-.venv/bin/python reolink_wifi_setup.py 192.168.1.60 -p '' \
-    --set-admin-password --new-password 'MyNewPass123'
+python reolink_wifi_setup.py 192.168.1.60 -p ''  --set-admin-password --new-password 'MyNewPass123'
 ```
 
 ### Wi-Fi
 
 ```bash
 # list networks the camera can see
-.venv/bin/python reolink_wifi_setup.py 192.168.1.60 -p 'pass' --scan
+python reolink_wifi_setup.py 192.168.1.60 -p 'pass' --scan
 
 # test credentials before committing
-.venv/bin/python reolink_wifi_setup.py 192.168.1.60 -p 'pass' \
-    --test-wifi --ssid 'YourSSID'
+python reolink_wifi_setup.py 192.168.1.60 -p 'pass' --test-wifi --ssid 'YourSSID'
 
 # set Wi-Fi (prompts for the Wi-Fi password)
-.venv/bin/python reolink_wifi_setup.py 192.168.1.60 -p 'pass' \
-    --set-wifi --ssid 'YourSSID'
+python reolink_wifi_setup.py 192.168.1.60 -p 'pass' --set-wifi --ssid 'YourSSID'
 ```
 
 ### Other
 
 ```bash
 # print local RTSP URLs
-.venv/bin/python reolink_wifi_setup.py 192.168.1.60 -p 'pass' --print-rtsp
+python reolink_wifi_setup.py 192.168.1.60 -p 'pass' --print-rtsp
 
 # best-effort disable Reolink UID/P2P cloud (still block WAN on the router!)
-.venv/bin/python reolink_wifi_setup.py 192.168.1.60 -p 'pass' --disable-uid
+python reolink_wifi_setup.py 192.168.1.60 -p 'pass' --disable-uid
 ```
 
 ---
@@ -192,34 +182,32 @@ Prompts twice for the new password (kept out of your shell history). Or non-inte
 IP=192.168.1.60
 
 # 1. Confirm uninitialized state (read-only)
-.venv/bin/python baichuan_init.py $IP probe
+python baichuan_init.py $IP probe
 
 # 2. Enable HTTP over Baichuan
-.venv/bin/python baichuan_init.py $IP enable --ports http
+python baichuan_init.py $IP enable --ports http
 
 # 3. Set the admin password over HTTP (you choose it; prompted)
-.venv/bin/python reolink_wifi_setup.py $IP -p '' --set-admin-password
+python reolink_wifi_setup.py $IP -p '' --set-admin-password
 
 # 4. Enable the rest of the service ports
-.venv/bin/python baichuan_init.py $IP -p '<newpass>' enable --ports rtsp onvif
+python baichuan_init.py $IP -p '<newpass>' enable --ports rtsp onvif
 
 # 5. (optional) Wi-Fi + RTSP URLs
-.venv/bin/python reolink_wifi_setup.py $IP -p '<newpass>' --scan
-.venv/bin/python reolink_wifi_setup.py $IP -p '<newpass>' --set-wifi --ssid 'YourSSID'
-.venv/bin/python reolink_wifi_setup.py $IP -p '<newpass>' --print-rtsp
+python reolink_wifi_setup.py $IP -p '<newpass>' --scan
+python reolink_wifi_setup.py $IP -p '<newpass>' --set-wifi --ssid 'YourSSID'
+python reolink_wifi_setup.py $IP -p '<newpass>' --print-rtsp
 
 # 6. On your router: BLOCK the camera from the internet (WAN).
 ```
 
-> Step 6 is the one that actually keeps the camera off the cloud. Disabling UID/P2P
-> on the device is best-effort; the firewall rule is what's enforceable.
+Step 6 is the one that actually keeps the camera off the cloud. Disabling UID/P2P on the device is best-effort; the firewall rule is what's enforceable.
 
 ---
 
-## Baichuan protocol notes
+## Baichuan protocol notes for future development
 
-Proprietary TCP/UDP protocol on port **9000**. Reverse-engineered; reference impl is
-`reolink_aio`, command names from the neolink Wireshark dissector.
+Proprietary TCP/UDP protocol on port **9000**. The reference impl is `reolink_aio`, command names from the neolink Wireshark dissector.
 
 - **Header**: magic `f0debc0a` + `cmd_id`(4 LE) + `mess_len`(4 LE) + `mess_id`(4) +
   enc/status(2) + `message_class`(2) [+ `payload_offset`(4) on 24-byte headers].
@@ -231,18 +219,15 @@ Proprietary TCP/UDP protocol on port **9000**. Reverse-engineered; reference imp
 - **Command IDs used here**: `1` login, `2` logout, `36` enable ports (ServerPort write),
   `37` read ports, `58` read users, `59` write user/password *(unverified)*, `80` version info.
 
-A fuller cheat-sheet (XML payloads, full cmd_id list, gotchas) lives in this project's
-Claude memory under `baichuan-protocol-reference`.
-
 ## Safety
 
 - Run all of this on an **isolated VLAN** with the camera blocked from the internet.
-- Sending an unknown/malformed Baichuan command is safe — the camera returns an error
-  code; these tools never write firmware.
-- If you get locked out (forgotten/unknown password), factory-reset with the pinhole
-  button and start over from `probe`.
+- Sending an unknown/malformed Baichuan command is safe — the camera returns an error code; these tools never write firmware.
+- If you get locked out (forgotten/unknown password), factory-reset with the pinhole button and start over from `probe`.
 
 ## Credits
 
 - [`reolink_aio`](https://github.com/starkillerOG/reolink_aio) — Baichuan + HTTP API library
 - [`neolink`](https://github.com/thirtythreeforty/neolink) — Baichuan reverse engineering & Wireshark dissector
+
+❤️
