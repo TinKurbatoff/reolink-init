@@ -72,9 +72,12 @@ Notes
 import argparse
 import asyncio
 import logging
+import os
 import sys
 
 from loguru import logger
+
+from reolink_env import load_env
 from rich.console import Console
 from rich.panel import Panel
 from rich.table import Table
@@ -434,11 +437,18 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         description="Initialize a Reolink camera over Baichuan (port 9000), no app required.",
     )
-    p.add_argument("ip", help="Camera IP, e.g. 192.168.1.60")
-    p.add_argument("-u", "--username", default="admin", help="Username (default: admin)")
     p.add_argument(
-        "-p", "--password", default="",
-        help="Current camera password. Empty for a factory-fresh camera (default).",
+        "ip", nargs="?", default=os.environ.get("REOLINK_IP"),
+        help="Camera IP, e.g. 192.168.1.60. Defaults to REOLINK_IP from .env.",
+    )
+    p.add_argument(
+        "-u", "--username", default=os.environ.get("REOLINK_USER", "admin"),
+        help="Username (default: admin, or REOLINK_USER).",
+    )
+    p.add_argument(
+        "-p", "--password", default=os.environ.get("REOLINK_PASSWORD", ""),
+        help="Current camera password. Defaults to REOLINK_PASSWORD from .env, "
+             "else empty for a factory-fresh camera.",
     )
     p.add_argument("--port", type=int, default=9000, help="Baichuan port (default: 9000)")
     p.add_argument("-v", "--verbose", action="store_true",
@@ -473,8 +483,39 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+COMMANDS = {"probe", "set-password", "enable", "init", "raw"}
+# Global options that consume the following token as their value.
+_VALUE_OPTS = {"-u", "--username", "-p", "--password", "--port"}
+
+
+def _inject_env_ip(argv: list[str]) -> list[str]:
+    """If the IP positional is omitted (first positional is a subcommand), splice
+    REOLINK_IP in before it so `baichuan_init.py set-password X` works from .env.
+    """
+    i = 0
+    while i < len(argv):
+        tok = argv[i]
+        if tok in _VALUE_OPTS:
+            i += 2
+            continue
+        if tok.startswith("-"):
+            i += 1
+            continue
+        if tok in COMMANDS:  # first positional is a command => IP was omitted
+            ip = os.environ.get("REOLINK_IP")
+            if ip:
+                return argv[:i] + [ip] + argv[i:]
+        break  # first positional is the IP (or unknown); leave argv as-is
+    return argv
+
+
 def main() -> None:
-    args = build_parser().parse_args()
+    load_env()
+    args = build_parser().parse_args(_inject_env_ip(sys.argv[1:]))
+    if not args.ip:
+        print("ERROR: camera IP required: pass it as an argument or set REOLINK_IP in .env",
+              file=sys.stderr)
+        sys.exit(2)
     setup_logging(args.verbose)
     show_banner()
 

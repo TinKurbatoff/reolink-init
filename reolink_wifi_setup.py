@@ -3,12 +3,15 @@
 import argparse
 import getpass
 import json
+import os
 import sys
 import urllib.parse
 import warnings
 
 import requests
 from requests.packages.urllib3.exceptions import InsecureRequestWarning
+
+from reolink_env import load_env
 
 warnings.simplefilter("ignore", InsecureRequestWarning)
 
@@ -308,24 +311,31 @@ def pretty_print(title, data):
 
 
 def main():
+    load_env()
+
     parser = argparse.ArgumentParser(description="Configure Reolink Wi-Fi locally using camera IP.")
 
     parser.add_argument(
         "ip",
-        help="Camera IP from router DHCP list, e.g. 192.168.1.60",
+        nargs="?",
+        default=os.environ.get("REOLINK_IP"),
+        help="Camera IP from router DHCP list, e.g. 192.168.1.60. "
+             "Defaults to REOLINK_IP from .env / environment.",
     )
 
     parser.add_argument(
         "-u",
         "--username",
-        default="admin",
-        help="Camera username. Default: admin",
+        default=os.environ.get("REOLINK_USER", "admin"),
+        help="Camera username. Default: admin (or REOLINK_USER).",
     )
 
     parser.add_argument(
         "-p",
         "--password",
-        help="Camera admin password. If omitted, you will be prompted.",
+        default=os.environ.get("REOLINK_PASSWORD"),
+        help="Camera admin password. Defaults to REOLINK_PASSWORD from .env; "
+             "if neither is set you will be prompted.",
     )
 
     parser.add_argument(
@@ -387,6 +397,9 @@ def main():
     )
 
     args = parser.parse_args()
+
+    if not args.ip:
+        parser.error("camera IP required: pass it as an argument or set REOLINK_IP in .env")
 
     user_admin = args.username
     camera_password = args.password

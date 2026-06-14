@@ -37,6 +37,30 @@ python3 -m venv .venv
 
 (All examples below use `.venv/bin/python`.)
 
+## Configuration (`.env`)
+
+To avoid repeating the IP and password, copy `.env.sample` to `.env` and fill it
+in:
+
+```bash
+cp .env.sample .env
+# then edit: REOLINK_IP, REOLINK_USER, REOLINK_PASSWORD
+```
+
+Both tools load `.env` automatically. Any value is used **only when the matching
+argument is omitted** — an explicit CLI argument (or a real environment variable)
+always wins. So with `.env` set you can run:
+
+```bash
+.venv/bin/python baichuan_init.py probe                  # IP + password from .env
+.venv/bin/python reolink_wifi_setup.py --scan            # IP + password from .env
+.venv/bin/python baichuan_init.py set-password 'NewPass' # IP from .env
+```
+
+`.env` is gitignored (it holds your password); `.env.sample` is committed.
+Recognised keys: `REOLINK_IP`, `REOLINK_USER` (default `admin`), `REOLINK_PASSWORD`
+(empty for a factory-fresh camera).
+
 ---
 
 ## `baichuan_init.py` — bootstrap over port 9000
