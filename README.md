@@ -79,7 +79,7 @@ Global options:
 ### `probe` — read-only state dump (changes nothing)
 
 ```bash
-.venv/bin/python baichuan_init.py 192.168.2.116 probe
+.venv/bin/python baichuan_init.py 192.168.1.60 probe
 ```
 
 Logs in and prints device info (cmd 80), users (cmd 58) and port state (cmd 37).
@@ -89,10 +89,10 @@ Use this first to confirm the camera is reachable and that blank-password login 
 
 ```bash
 # default: http https rtsp onvif
-.venv/bin/python baichuan_init.py 192.168.2.116 enable
+.venv/bin/python baichuan_init.py 192.168.1.60 enable
 
 # specific ports
-.venv/bin/python baichuan_init.py 192.168.2.116 enable --ports http rtsp onvif
+.venv/bin/python baichuan_init.py 192.168.1.60 enable --ports http rtsp onvif
 ```
 
 Port choices: `http https rtmp rtsp onvif`. After HTTP is enabled the camera's web
@@ -101,7 +101,7 @@ server takes a few seconds to start listening on :80.
 ### `set-password` — set the admin password
 
 ```bash
-.venv/bin/python baichuan_init.py 192.168.2.116 set-password 'MyNewPass123'
+.venv/bin/python baichuan_init.py 192.168.1.60 set-password 'MyNewPass123'
 ```
 
 Enables HTTP (cmd 36) and then sets the password over the **verified** HTTP
@@ -117,7 +117,7 @@ password does not change), so it is not used here; its payload remains in
 ### `init` — all-in-one
 
 ```bash
-.venv/bin/python baichuan_init.py 192.168.2.116 init 'MyNewPass123'
+.venv/bin/python baichuan_init.py 192.168.1.60 init 'MyNewPass123'
 ```
 
 Enables HTTP, sets the password over HTTP (verified), then re-logs-in over
@@ -126,8 +126,8 @@ Baichuan with the new password and enables the default service ports.
 ### `raw` — send an arbitrary command (for experimentation)
 
 ```bash
-.venv/bin/python baichuan_init.py 192.168.2.116 raw --cmd-id 80
-.venv/bin/python baichuan_init.py 192.168.2.116 raw --cmd-id 59 \
+.venv/bin/python baichuan_init.py 192.168.1.60 raw --cmd-id 80
+.venv/bin/python baichuan_init.py 192.168.1.60 raw --cmd-id 59 \
     --body-file mybody.xml -p 'currentpass'
 ```
 
@@ -149,13 +149,13 @@ python reolink_wifi_setup.py <IP> [-u USER] [-p PASSWORD] <flags>
 ### Set the admin password (recommended path)
 
 ```bash
-.venv/bin/python reolink_wifi_setup.py 192.168.2.116 -p '' --set-admin-password
+.venv/bin/python reolink_wifi_setup.py 192.168.1.60 -p '' --set-admin-password
 ```
 
 Prompts twice for the new password (kept out of your shell history). Or non-interactively:
 
 ```bash
-.venv/bin/python reolink_wifi_setup.py 192.168.2.116 -p '' \
+.venv/bin/python reolink_wifi_setup.py 192.168.1.60 -p '' \
     --set-admin-password --new-password 'MyNewPass123'
 ```
 
@@ -163,14 +163,14 @@ Prompts twice for the new password (kept out of your shell history). Or non-inte
 
 ```bash
 # list networks the camera can see
-.venv/bin/python reolink_wifi_setup.py 192.168.2.116 -p 'pass' --scan
+.venv/bin/python reolink_wifi_setup.py 192.168.1.60 -p 'pass' --scan
 
 # test credentials before committing
-.venv/bin/python reolink_wifi_setup.py 192.168.2.116 -p 'pass' \
+.venv/bin/python reolink_wifi_setup.py 192.168.1.60 -p 'pass' \
     --test-wifi --ssid 'YourSSID'
 
 # set Wi-Fi (prompts for the Wi-Fi password)
-.venv/bin/python reolink_wifi_setup.py 192.168.2.116 -p 'pass' \
+.venv/bin/python reolink_wifi_setup.py 192.168.1.60 -p 'pass' \
     --set-wifi --ssid 'YourSSID'
 ```
 
@@ -178,10 +178,10 @@ Prompts twice for the new password (kept out of your shell history). Or non-inte
 
 ```bash
 # print local RTSP URLs
-.venv/bin/python reolink_wifi_setup.py 192.168.2.116 -p 'pass' --print-rtsp
+.venv/bin/python reolink_wifi_setup.py 192.168.1.60 -p 'pass' --print-rtsp
 
 # best-effort disable Reolink UID/P2P cloud (still block WAN on the router!)
-.venv/bin/python reolink_wifi_setup.py 192.168.2.116 -p 'pass' --disable-uid
+.venv/bin/python reolink_wifi_setup.py 192.168.1.60 -p 'pass' --disable-uid
 ```
 
 ---
@@ -189,7 +189,7 @@ Prompts twice for the new password (kept out of your shell history). Or non-inte
 ## Recommended end-to-end flow (fresh camera)
 
 ```bash
-IP=192.168.2.116
+IP=192.168.1.60
 
 # 1. Confirm uninitialized state (read-only)
 .venv/bin/python baichuan_init.py $IP probe

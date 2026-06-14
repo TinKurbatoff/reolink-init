@@ -1,0 +1,4 @@
+reolink-aio
+loguru
+rich
+requests
