@@ -1,0 +1,500 @@
+#!/usr/bin/env python3
+"""
+baichuan_init.py — initialize a brand-new Reolink camera over the Baichuan
+protocol (TCP port 9000), with NO Reolink app or desktop client.
+
+Why this exists
+---------------
+A factory-fresh Reolink camera (e.g. RLC-510WA on recent firmware) ships
+*uninitialized*: no admin password is set and HTTP/HTTPS/RTSP/ONVIF are all
+disabled, so only port 9000 (the proprietary "Baichuan" protocol) is open.
+The official apps use that port to (a) set the first admin password and
+(b) enable the standard ports. This script does the same two things using the
+reverse-engineered protocol, after which the plain-HTTP `reolink_wifi_setup.py`
+can take over.
+
+How it works
+------------
+The framing, XOR/AES encryption and the legacy->modern login handshake are all
+already implemented (and battle-tested) in the `reolink_aio` library, which we
+reuse via `Host(..., bc_only=True).baichuan`. The Baichuan command IDs come from
+the neolink Wireshark dissector:
+
+    cmd_id  1   login
+    cmd_id  2   logout
+    cmd_id 36   <ServerPort> (write)   -> enable HTTP/HTTPS/RTSP/ONVIF
+    cmd_id 37   <ServerPort>           -> read port state          (GetNetPort)
+    cmd_id 58   <UserList>             -> read users               (GetUser)
+    cmd_id 59   <UserList> (write)     -> add/modify user+password  <-- the one
+    cmd_id 80   <VersionInfo>          -> device/firmware info       piece not in
+                                                                     reolink_aio
+
+reolink_aio already implements cmd 1/2/36/37/58/80. The ONLY thing it lacks is
+the cmd_id 59 user write, so that XML is the single reverse-engineered payload
+in this file. If the camera rejects it, use `probe` to inspect the read-side
+`<UserList>` (cmd 58) structure and/or `raw` to replay exact bytes captured
+from the official client, then tweak `build_set_password_xml()` below.
+
+Usage
+-----
+    pip install reolink-aio loguru rich
+
+    # 1. Read-only: confirm the camera is reachable + uninitialized, and that
+    #    blank-password login works. Changes nothing.
+    python baichuan_init.py 192.168.1.60 probe
+
+    # 2. Set the first admin password.
+    python baichuan_init.py 192.168.1.60 set-password 'MyNewPass123'
+
+    # 3. Turn on the normal service ports.
+    python baichuan_init.py 192.168.1.60 enable --password 'MyNewPass123' \
+        --ports http https rtsp onvif
+
+    # Or do 2+3 in one shot:
+    python baichuan_init.py 192.168.1.60 init 'MyNewPass123'
+
+    # Escape hatch: send an arbitrary cmd_id with an XML body read from a file
+    # (e.g. reconstructed from a packet capture).
+    python baichuan_init.py 192.168.1.60 raw --cmd-id 59 --body-file mybody.xml \
+        --password 'MyNewPass123'
+
+    # Add -v for debug logging (shows the reolink_aio Baichuan wire traffic).
+
+Notes
+-----
+* A fresh camera accepts admin with an EMPTY password; that is the default for
+  `probe`/`set-password`. Pass --username/--password to override.
+* Sending a wrong command is safe: the camera replies with an error code, it
+  does not brick. This script never writes firmware.
+* Do this on an isolated VLAN with the camera blocked from the internet.
+"""
+
+import argparse
+import asyncio
+import logging
+import sys
+
+from loguru import logger
+from rich.console import Console
+from rich.panel import Panel
+from rich.table import Table
+from rich.text import Text
+
+from reolink_aio.api import Host
+from reolink_aio.baichuan.util import PortType
+from reolink_aio.exceptions import (
+    ApiError,
+    CredentialsInvalidError,
+    ReolinkError,
+)
+
+console = Console()
+
+# --------------------------------------------------------------------------- #
+#  ASCII art banner
+# --------------------------------------------------------------------------- #
+BANNER = r"""
+ ____       _      _ _       _      ___       _ _
+|  _ \ ___ | | ___(_) |_ __ | | __ |_ _|_ __ (_) |_
+| |_) / _ \| |/ _ \ | | '_ \| |/ /  | || '_ \| | __|
+|  _ < (_) | |  __/ | | | | |   <   | || | | | | |_
+|_| \_\___/|_|\___|_|_|_| |_|_|\_\ |___|_| |_|_|\__|
+   B A I C H U A N   ( port 9000 )   no app required
+"""
+
+
+def show_banner() -> None:
+    art = Text(BANNER, style="bold cyan")
+    console.print(
+        Panel(
+            art,
+            border_style="cyan",
+            subtitle="[dim]reverse-engineered camera init • be on an isolated VLAN[/dim]",
+        )
+    )
+
+
+# --------------------------------------------------------------------------- #
+#  Logging: route loguru + reolink_aio's stdlib logging through one sink
+# --------------------------------------------------------------------------- #
+class _InterceptHandler(logging.Handler):
+    """Forward stdlib logging records (used by reolink_aio) into loguru."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            level = logger.level(record.levelname).name
+        except ValueError:
+            level = record.levelno
+        frame, depth = logging.currentframe(), 2
+        while frame and frame.f_code.co_filename == logging.__file__:
+            frame = frame.f_back
+            depth += 1
+        logger.opt(depth=depth, exception=record.exc_info).log(
+            level, record.getMessage()
+        )
+
+
+def setup_logging(verbose: bool) -> None:
+    logger.remove()
+    logger.add(
+        sys.stderr,
+        level="DEBUG" if verbose else "INFO",
+        format=(
+            "<dim>{time:HH:mm:ss}</dim> <level>{level: <7}</level> "
+            "<level>{message}</level>"
+        ),
+        colorize=True,
+    )
+    # Capture reolink_aio's internal logging too (esp. the Baichuan wire debug).
+    logging.basicConfig(handlers=[_InterceptHandler()], level=0, force=True)
+    logging.getLogger("reolink_aio").setLevel(
+        logging.DEBUG if verbose else logging.WARNING
+    )
+
+
+# --------------------------------------------------------------------------- #
+#  Baichuan helpers
+# --------------------------------------------------------------------------- #
+XML_HEADER = '<?xml version="1.0" encoding="UTF-8" ?>\n'
+
+# cmd_id for the UserList write. From the neolink dissector: 59 = <UserList> (write).
+CMD_SET_USER = 59
+
+
+def build_set_password_xml(username: str, new_password: str, user_level: int = 1,
+                           old_password: str | None = None) -> str:
+    """
+    Construct the cmd_id 59 (<UserList> write) body that sets a user's password.
+
+    This is the single reverse-engineered payload in the project. It mirrors the
+    read side (cmd 58), which reolink_aio parses as:
+        <UserList><User><userName>..</userName><userLevel>..</userLevel></User></UserList>
+    with userLevel "1" == admin.
+
+    IMPORTANT: a password change must use the `newPassword`/`oldPassword` fields,
+    NOT a plain `password`. On the documented HTTP `ModifyUser` CGI a plain
+    `password` field is accepted (rspCode 200) but silently ignored — the password
+    does not change — and the same mistake is the likely reason an earlier
+    `<password>` guess here was a no-op. `oldPassword` is the current password
+    (empty for a fresh camera). The HTTP path (reolink_wifi_setup.py
+    --set-admin-password) is still the verified one; prefer it when port 80 is open.
+
+    If the camera rejects this, inspect the real read structure with `probe`
+    and/or capture the official client and adjust the element names here.
+    """
+    old = old_password or ""
+    return (
+        XML_HEADER
+        + "<body>\n"
+        + '<UserList version="1.1">\n'
+        + "<User>\n"
+        + f"<userName>{username}</userName>\n"
+        + f"<oldPassword>{old}</oldPassword>\n"
+        + f"<newPassword>{new_password}</newPassword>\n"
+        + f"<userLevel>{user_level}</userLevel>\n"
+        + "</User>\n"
+        + "</UserList>\n"
+        + "</body>"
+    )
+
+
+def make_host(ip: str, username: str, password: str, port: int) -> Host:
+    """Create a Baichuan-only reolink_aio Host."""
+    return Host(host=ip, username=username, password=password, bc_port=port, bc_only=True)
+
+
+async def _login(host: Host, username: str, password: str) -> None:
+    """Log in over Baichuan, with a clearer message on the common failure modes."""
+    blank = "" if password else " [dim](empty password)[/dim]"
+    logger.info(f"Connecting to {host._host}:{host.baichuan.port} over Baichuan...")
+    try:
+        await host.baichuan.login()
+    except CredentialsInvalidError:
+        logger.error(
+            "Login rejected. For a factory-fresh camera leave --password empty "
+            "(the default). If you already set a password, pass it with --password. "
+            "If the camera is initialized but you forgot the password, factory-reset "
+            "it (hold the reset pin)."
+        )
+        raise
+    console.print(f"[green]✓[/green] Login OK as [bold]{username}[/bold]{blank}")
+
+
+# --------------------------------------------------------------------------- #
+#  Commands
+# --------------------------------------------------------------------------- #
+async def cmd_probe(args) -> None:
+    """Read-only: log in and dump version, users and port state. Changes nothing."""
+    host = make_host(args.ip, args.username, args.password, args.port)
+    try:
+        await _login(host, args.username, args.password)
+
+        # cmd 80 -> VersionInfo
+        try:
+            info = await host.baichuan.get_info()
+            table = Table(title="Device info (cmd 80)", title_style="bold cyan",
+                          show_header=False, border_style="dim")
+            for k, v in info.items():
+                table.add_row(f"[cyan]{k}[/cyan]", str(v))
+            console.print(table)
+        except ReolinkError as err:
+            logger.warning(f"get_info failed: {err}")
+
+        # cmd 58 -> UserList (read)
+        try:
+            await host.baichuan.GetUser()
+            table = Table(title="Users (cmd 58)", title_style="bold cyan",
+                          border_style="dim")
+            table.add_column("userName", style="bold")
+            table.add_column("level")
+            table.add_column("raw")
+            for u in host._users:
+                table.add_row(u.get("userName", "?"), u.get("level", "?"), str(u))
+            console.print(table)
+        except ReolinkError as err:
+            logger.warning(f"GetUser failed: {err}")
+
+        # cmd 37 -> ServerPort (read)
+        try:
+            ports = await host.baichuan.get_ports()
+            table = Table(title="Ports (cmd 37)", title_style="bold cyan",
+                          border_style="dim")
+            table.add_column("protocol", style="bold")
+            table.add_column("state")
+            for proto, state in ports.items():
+                enabled = state.get("enable")
+                style = "green" if enabled else "red"
+                table.add_row(f"[{style}]{proto}[/{style}]", str(state))
+            console.print(table)
+        except ReolinkError as err:
+            logger.warning(f"get_ports failed: {err}")
+
+        console.print(Panel("[bold green]Probe complete — nothing was changed.[/bold green]",
+                            border_style="green"))
+    finally:
+        await _safe_logout(host)
+
+
+async def _set_password(host: Host, username: str, new_password: str,
+                        user_level: int, old_password: str | None) -> str:
+    xml = build_set_password_xml(username, new_password, user_level, old_password)
+    logger.debug(f"cmd {CMD_SET_USER} body:\n{xml}")
+    return await host.baichuan.send(cmd_id=CMD_SET_USER, body=xml)
+
+
+async def _ensure_http(host: Host) -> None:
+    """Enable the HTTP service port (cmd 36) and wait for :80 to come up."""
+    logger.info("Enabling HTTP (cmd 36) so the password can be set over the CGI...")
+    await host.baichuan.set_port_enabled(PortType.http, True)
+    await asyncio.sleep(3)  # the web daemon takes a few seconds to start listening
+
+
+def _set_password_via_http(ip: str, username: str, old_password: str,
+                           new_password: str) -> None:
+    """
+    Set the admin password over the documented HTTP `ModifyUser` CGI.
+
+    This is the VERIFIED path. The Baichuan cmd 59 write
+    (`build_set_password_xml`) is accepted by the camera but is a silent no-op
+    on tested firmware, so the actual change goes over HTTP. `ReolinkCamera`
+    sends `newPassword`/`oldPassword` and re-logs-in to confirm the change.
+    """
+    from reolink_wifi_setup import ReolinkCamera
+
+    cam = ReolinkCamera(ip=ip, username=username, password=old_password)
+    cam.login()
+    try:
+        cam.set_admin_password(new_password)  # raises if the change didn't take
+    finally:
+        cam.logout()
+
+
+async def cmd_set_password(args) -> None:
+    # Open HTTP over Baichuan, then set the password over the verified HTTP CGI.
+    host = make_host(args.ip, args.username, args.password, args.port)
+    try:
+        await _login(host, args.username, args.password)
+        await _ensure_http(host)
+    finally:
+        await _safe_logout(host)
+
+    logger.info(f"Setting password for '{args.username}' over HTTP ModifyUser...")
+    _set_password_via_http(args.ip, args.username, args.password, args.new_password)
+    console.print("[green]✓[/green] Admin password set and verified.")
+    console.print(
+        "[dim]Next: run [bold]enable[/bold] with the NEW password to open "
+        "RTSP/ONVIF, then use reolink_wifi_setup.py over HTTP.[/dim]"
+    )
+
+
+async def _enable_ports(host: Host, ports: list[str]) -> None:
+    name_to_type = {p.value: p for p in PortType}
+    for name in ports:
+        ptype = name_to_type.get(name)
+        if ptype is None:
+            logger.warning(f"unknown port '{name}', skipping")
+            continue
+        await host.baichuan.set_port_enabled(ptype, True)  # cmd 36
+        console.print(f"  [green]✓[/green] enabled [bold]{name}[/bold]")
+
+
+def _print_port_state(ports: dict) -> None:
+    table = Table(title="Port state now", title_style="bold cyan", border_style="dim")
+    table.add_column("protocol", style="bold")
+    table.add_column("state")
+    for proto, state in ports.items():
+        enabled = state.get("enable")
+        style = "green" if enabled else "red"
+        table.add_row(f"[{style}]{proto}[/{style}]", str(state))
+    console.print(table)
+
+
+async def cmd_enable(args) -> None:
+    host = make_host(args.ip, args.username, args.password, args.port)
+    try:
+        await _login(host, args.username, args.password)
+        logger.info(f"Enabling ports via cmd 36: {', '.join(args.ports)}")
+        await _enable_ports(host, args.ports)
+        _print_port_state(await host.baichuan.get_ports())
+    finally:
+        await _safe_logout(host)
+
+
+async def cmd_init(args) -> None:
+    """All-in-one: enable HTTP, set password over HTTP, then enable the rest."""
+    # Step 1: open HTTP (cmd 36) with the current (probably empty) credentials.
+    host = make_host(args.ip, args.username, args.password, args.port)
+    try:
+        await _login(host, args.username, args.password)
+        await _ensure_http(host)
+    finally:
+        await _safe_logout(host)
+
+    # Step 2: set the password over the verified HTTP ModifyUser CGI.
+    logger.info("Setting password over HTTP ModifyUser...")
+    _set_password_via_http(args.ip, args.username, args.password, args.new_password)
+    console.print("[green]✓[/green] Password set and verified.")
+
+    # The session is invalidated by the password change; reconnect fresh.
+    logger.info("Reconnecting over Baichuan with the new password...")
+    await asyncio.sleep(2)
+
+    # Step 2: log in with the NEW password and enable the ports.
+    host2 = make_host(args.ip, args.username, args.new_password, args.port)
+    try:
+        await _login(host2, args.username, args.new_password)
+        logger.info(f"Enabling ports: {', '.join(args.ports)}")
+        await _enable_ports(host2, args.ports)
+        _print_port_state(await host2.baichuan.get_ports())
+        console.print(Panel(
+            "[bold green]Done — the camera is initialized.[/bold green]\n"
+            "From here use plain HTTP, e.g.:\n"
+            f"  [cyan]python reolink_wifi_setup.py {args.ip} -u {args.username} "
+            f"-p '{args.new_password}' --scan[/cyan]",
+            border_style="green",
+        ))
+    finally:
+        await _safe_logout(host2)
+
+
+async def cmd_raw(args) -> None:
+    """Send an arbitrary cmd_id with a body read from a file. For experimentation."""
+    body = ""
+    if args.body_file:
+        with open(args.body_file, "r", encoding="utf-8") as fh:
+            body = fh.read()
+    host = make_host(args.ip, args.username, args.password, args.port)
+    try:
+        await _login(host, args.username, args.password)
+        logger.info(f"Sending cmd_id {args.cmd_id} ({len(body)} byte body)...")
+        resp = await host.baichuan.send(cmd_id=args.cmd_id, body=body)
+        console.print(Panel(
+            resp if resp.strip() else "[dim](empty / status-only OK)[/dim]",
+            title=f"cmd {args.cmd_id} response", border_style="dim",
+        ))
+    finally:
+        await _safe_logout(host)
+
+
+async def _safe_logout(host: Host) -> None:
+    try:
+        await host.baichuan.logout()
+    except ReolinkError:
+        pass
+    try:
+        await host.logout()
+    except ReolinkError:
+        pass
+
+
+# --------------------------------------------------------------------------- #
+#  CLI
+# --------------------------------------------------------------------------- #
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        description="Initialize a Reolink camera over Baichuan (port 9000), no app required.",
+    )
+    p.add_argument("ip", help="Camera IP, e.g. 192.168.1.60")
+    p.add_argument("-u", "--username", default="admin", help="Username (default: admin)")
+    p.add_argument(
+        "-p", "--password", default="",
+        help="Current camera password. Empty for a factory-fresh camera (default).",
+    )
+    p.add_argument("--port", type=int, default=9000, help="Baichuan port (default: 9000)")
+    p.add_argument("-v", "--verbose", action="store_true",
+                   help="Debug logging, including the reolink_aio Baichuan wire traffic.")
+
+    sub = p.add_subparsers(dest="command", required=True)
+
+    sub.add_parser("probe", help="Read-only: dump version, users, ports. Changes nothing.")
+
+    sp = sub.add_parser("set-password", help="Set the admin password (cmd 59).")
+    sp.add_argument("new_password", help="The new password to set.")
+    sp.add_argument("--user-level", type=int, default=1, help="1=admin (default), 0=guest")
+
+    en = sub.add_parser("enable", help="Enable service ports (cmd 36).")
+    en.add_argument(
+        "--ports", nargs="+", default=["http", "https", "rtsp", "onvif"],
+        help="Ports to enable (default: http https rtsp onvif). Choices: http https rtmp rtsp onvif",
+    )
+
+    ini = sub.add_parser("init", help="All-in-one: set password then enable ports.")
+    ini.add_argument("new_password", help="The new admin password to set.")
+    ini.add_argument("--user-level", type=int, default=1, help="1=admin (default), 0=guest")
+    ini.add_argument(
+        "--ports", nargs="+", default=["http", "https", "rtsp", "onvif"],
+        help="Ports to enable after setting the password.",
+    )
+
+    rw = sub.add_parser("raw", help="Send an arbitrary cmd_id with an XML body file.")
+    rw.add_argument("--cmd-id", type=int, required=True)
+    rw.add_argument("--body-file", help="File containing the XML body to send.")
+
+    return p
+
+
+def main() -> None:
+    args = build_parser().parse_args()
+    setup_logging(args.verbose)
+    show_banner()
+
+    handlers = {
+        "probe": cmd_probe,
+        "set-password": cmd_set_password,
+        "enable": cmd_enable,
+        "init": cmd_init,
+        "raw": cmd_raw,
+    }
+    try:
+        asyncio.run(handlers[args.command](args))
+    except CredentialsInvalidError:
+        sys.exit(2)
+    except (ApiError, ReolinkError) as err:
+        logger.error(str(err))
+        sys.exit(1)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+
+if __name__ == "__main__":
+    main()
