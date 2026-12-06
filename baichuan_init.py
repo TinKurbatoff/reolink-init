@@ -43,27 +43,33 @@ Usage
     #    blank-password login works. Changes nothing.
     python baichuan_init.py 192.168.1.60 probe
 
-    # 2. Set the first admin password.
-    python baichuan_init.py 192.168.1.60 set-password 'MyNewPass123'
+    # 2. Set the first admin password (you are prompted for it, twice).
+    python baichuan_init.py 192.168.1.60 set-password
 
-    # 3. Turn on the normal service ports.
-    python baichuan_init.py 192.168.1.60 enable --password 'MyNewPass123' \
+    # 3. Turn on the normal service ports (prompts for the current password).
+    python baichuan_init.py 192.168.1.60 --ask-password enable \
         --ports http https rtsp onvif
 
     # Or do 2+3 in one shot:
-    python baichuan_init.py 192.168.1.60 init 'MyNewPass123'
+    python baichuan_init.py 192.168.1.60 init
 
     # Escape hatch: send an arbitrary cmd_id with an XML body read from a file
     # (e.g. reconstructed from a packet capture).
-    python baichuan_init.py 192.168.1.60 raw --cmd-id 59 --body-file mybody.xml \
-        --password 'MyNewPass123'
+    python baichuan_init.py 192.168.1.60 --ask-password raw --cmd-id 59 \
+        --body-file mybody.xml
 
     # Add -v for debug logging (shows the reolink_aio Baichuan wire traffic).
 
 Notes
 -----
 * A fresh camera accepts admin with an EMPTY password; that is the default for
-  `probe`/`set-password`. Pass --username/--password to override.
+  `probe`/`set-password`. Pass --username and --ask-password to override.
+* Passwords can still be given on the command line (-p, or as the argument to
+  set-password/init) for scripting, but they are then visible in shell history
+  and the process list. Prefer the prompts or REOLINK_PASSWORD in .env.
+* The password change goes over HTTPS when the camera offers it (self-signed
+  certificate, so unauthenticated but encrypted); plain HTTP is only a fallback
+  and can be refused with --https-only.
 * Sending a wrong command is safe: the camera replies with an error code, it
   does not brick. This script never writes firmware.
 * Do this on an isolated VLAN with the camera blocked from the internet.
@@ -71,9 +77,11 @@ Notes
 
 import argparse
 import asyncio
+import getpass
 import logging
 import os
 import sys
+from xml.sax.saxutils import escape as xml_escape
 
 from loguru import logger
 
@@ -185,7 +193,9 @@ def build_set_password_xml(username: str, new_password: str, user_level: int = 1
     If the camera rejects this, inspect the real read structure with `probe`
     and/or capture the official client and adjust the element names here.
     """
-    old = old_password or ""
+    old = xml_escape(old_password or "")
+    username = xml_escape(username)
+    new_password = xml_escape(new_password)
     return (
         XML_HEADER
         + "<body>\n"
@@ -281,52 +291,122 @@ async def cmd_probe(args) -> None:
 async def _set_password(host: Host, username: str, new_password: str,
                         user_level: int, old_password: str | None) -> str:
     xml = build_set_password_xml(username, new_password, user_level, old_password)
-    logger.debug(f"cmd {CMD_SET_USER} body:\n{xml}")
+    # The body holds both passwords, so only its size is logged.
+    logger.debug(f"cmd {CMD_SET_USER} body: {len(xml)} bytes (not logged: contains passwords)")
     return await host.baichuan.send(cmd_id=CMD_SET_USER, body=xml)
 
 
-async def _ensure_http(host: Host) -> None:
-    """Enable the HTTP service port (cmd 36) and wait for :80 to come up."""
-    logger.info("Enabling HTTP (cmd 36) so the password can be set over the CGI...")
-    await host.baichuan.set_port_enabled(PortType.http, True)
-    await asyncio.sleep(3)  # the web daemon takes a few seconds to start listening
+WEB_PORTS = {"https": 443, "http": 80}
+WEB_WAIT_SECONDS = 20  # the web daemon takes a few seconds to start listening
 
 
-def _set_password_via_http(ip: str, username: str, old_password: str,
-                           new_password: str) -> None:
+async def _wait_for_port(ip: str, port: int, timeout: float = WEB_WAIT_SECONDS) -> bool:
+    """Return True once a TCP connect to ip:port succeeds, False after `timeout`."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while True:
+        try:
+            _reader, writer = await asyncio.wait_for(
+                asyncio.open_connection(ip, port), timeout=2
+            )
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass
+            return True
+        except (OSError, asyncio.TimeoutError):
+            if loop.time() >= deadline:
+                return False
+            await asyncio.sleep(1)
+
+
+async def _open_web(host: Host, ip: str, https_only: bool) -> str:
     """
-    Set the admin password over the documented HTTP `ModifyUser` CGI.
+    Open a web port (cmd 36) for the CGI password change; return its scheme.
+
+    HTTPS is preferred so the password is not sent in cleartext. Plain HTTP is
+    only enabled if HTTPS does not come up, and never with `https_only`.
+    """
+    logger.info("Enabling HTTPS (cmd 36) so the password can be set over the CGI...")
+    try:
+        await host.baichuan.set_port_enabled(PortType.https, True)
+        if await _wait_for_port(ip, WEB_PORTS["https"]):
+            return "https"
+        logger.warning(f"HTTPS port {WEB_PORTS['https']} did not come up.")
+    except ReolinkError as err:
+        logger.warning(f"Could not enable HTTPS: {err}")
+
+    if https_only:
+        raise ReolinkError("HTTPS is unavailable and --https-only was given; "
+                           "the password was NOT changed.")
+
+    logger.warning(
+        "Falling back to plain HTTP: the password will be sent UNENCRYPTED on "
+        "the network. Use --https-only to refuse this."
+    )
+    await host.baichuan.set_port_enabled(PortType.http, True)
+    if not await _wait_for_port(ip, WEB_PORTS["http"]):
+        raise ReolinkError(f"HTTP port {WEB_PORTS['http']} did not come up; "
+                           "the password was NOT changed.")
+    return "http"
+
+
+def _set_password_via_web(ip: str, username: str, old_password: str,
+                          new_password: str, scheme: str) -> None:
+    """
+    Set the admin password over the documented `ModifyUser` CGI.
 
     This is the VERIFIED path. The Baichuan cmd 59 write
     (`build_set_password_xml`) is accepted by the camera but is a silent no-op
-    on tested firmware, so the actual change goes over HTTP. `ReolinkCamera`
-    sends `newPassword`/`oldPassword` and re-logs-in to confirm the change.
+    on tested firmware, so the actual change goes over the web API.
+    `ReolinkCamera` sends `newPassword`/`oldPassword` and re-logs-in to confirm
+    the change. Only `scheme` is used: there is no silent downgrade to HTTP.
     """
-    from reolink_wifi_setup import ReolinkCamera
+    from reolink_wifi_setup import ReolinkAPIError, ReolinkCamera
 
-    cam = ReolinkCamera(ip=ip, username=username, password=old_password)
-    cam.login()
+    cam = ReolinkCamera(ip=ip, username=username, password=old_password,
+                        schemes=(scheme,))
     try:
-        cam.set_admin_password(new_password)  # raises if the change didn't take
-    finally:
-        cam.logout()
+        cam.login()
+        try:
+            cam.set_admin_password(new_password)  # raises if the change didn't take
+        finally:
+            cam.logout()
+    except ReolinkAPIError as err:
+        raise ReolinkError(f"Password change over {scheme.upper()} failed: {err}") from err
+
+
+def _prompt_new_password(args) -> str:
+    """Return the new password: the CLI argument if given, else prompt twice."""
+    new_password = args.new_password
+    if new_password is None:
+        new_password = getpass.getpass(f"New password for '{args.username}': ")
+        if new_password != getpass.getpass("Confirm new password: "):
+            logger.error("Passwords do not match.")
+            sys.exit(2)
+    if not new_password:
+        logger.error("The new password must not be empty.")
+        sys.exit(2)
+    return new_password
 
 
 async def cmd_set_password(args) -> None:
-    # Open HTTP over Baichuan, then set the password over the verified HTTP CGI.
+    # Open a web port over Baichuan, then set the password over the verified CGI.
+    new_password = _prompt_new_password(args)
     host = make_host(args.ip, args.username, args.password, args.port)
     try:
         await _login(host, args.username, args.password)
-        await _ensure_http(host)
+        scheme = await _open_web(host, args.ip, args.https_only)
     finally:
         await _safe_logout(host)
 
-    logger.info(f"Setting password for '{args.username}' over HTTP ModifyUser...")
-    _set_password_via_http(args.ip, args.username, args.password, args.new_password)
+    logger.info(f"Setting password for '{args.username}' over {scheme.upper()} ModifyUser...")
+    _set_password_via_web(args.ip, args.username, args.password, new_password, scheme)
     console.print("[green]✓[/green] Admin password set and verified.")
     console.print(
-        "[dim]Next: run [bold]enable[/bold] with the NEW password to open "
-        "RTSP/ONVIF, then use reolink_wifi_setup.py over HTTP.[/dim]"
+        "[dim]Next: run [bold]--ask-password enable[/bold] with the NEW password "
+        "to open RTSP/ONVIF, then use reolink_wifi_setup.py.[/dim]"
     )
 
 
@@ -364,36 +444,38 @@ async def cmd_enable(args) -> None:
 
 
 async def cmd_init(args) -> None:
-    """All-in-one: enable HTTP, set password over HTTP, then enable the rest."""
-    # Step 1: open HTTP (cmd 36) with the current (probably empty) credentials.
+    """All-in-one: open HTTPS, set password over the CGI, then enable the rest."""
+    new_password = _prompt_new_password(args)
+
+    # Step 1: open a web port (cmd 36) with the current (probably empty) credentials.
     host = make_host(args.ip, args.username, args.password, args.port)
     try:
         await _login(host, args.username, args.password)
-        await _ensure_http(host)
+        scheme = await _open_web(host, args.ip, args.https_only)
     finally:
         await _safe_logout(host)
 
-    # Step 2: set the password over the verified HTTP ModifyUser CGI.
-    logger.info("Setting password over HTTP ModifyUser...")
-    _set_password_via_http(args.ip, args.username, args.password, args.new_password)
+    # Step 2: set the password over the verified ModifyUser CGI.
+    logger.info(f"Setting password over {scheme.upper()} ModifyUser...")
+    _set_password_via_web(args.ip, args.username, args.password, new_password, scheme)
     console.print("[green]✓[/green] Password set and verified.")
 
     # The session is invalidated by the password change; reconnect fresh.
     logger.info("Reconnecting over Baichuan with the new password...")
     await asyncio.sleep(2)
 
-    # Step 2: log in with the NEW password and enable the ports.
-    host2 = make_host(args.ip, args.username, args.new_password, args.port)
+    # Step 3: log in with the NEW password and enable the ports.
+    host2 = make_host(args.ip, args.username, new_password, args.port)
     try:
-        await _login(host2, args.username, args.new_password)
+        await _login(host2, args.username, new_password)
         logger.info(f"Enabling ports: {', '.join(args.ports)}")
         await _enable_ports(host2, args.ports)
         _print_port_state(await host2.baichuan.get_ports())
         console.print(Panel(
             "[bold green]Done — the camera is initialized.[/bold green]\n"
-            "From here use plain HTTP, e.g.:\n"
+            "From here use the web API (you will be prompted for the password), e.g.:\n"
             f"  [cyan]python reolink_wifi_setup.py {args.ip} -u {args.username} "
-            f"-p '{args.new_password}' --scan[/cyan]",
+            "--https-only --scan[/cyan]",
             border_style="green",
         ))
     finally:
@@ -448,7 +530,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "-p", "--password", default=os.environ.get("REOLINK_PASSWORD", ""),
         help="Current camera password. Defaults to REOLINK_PASSWORD from .env, "
-             "else empty for a factory-fresh camera.",
+             "else empty for a factory-fresh camera. Visible in shell history and "
+             "the process list: prefer --ask-password or .env.",
+    )
+    p.add_argument(
+        "-P", "--ask-password", action="store_true",
+        help="Prompt for the current camera password instead of taking it from "
+             "-p or .env.",
     )
     p.add_argument("--port", type=int, default=9000, help="Baichuan port (default: 9000)")
     p.add_argument("-v", "--verbose", action="store_true",
@@ -458,8 +546,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("probe", help="Read-only: dump version, users, ports. Changes nothing.")
 
-    sp = sub.add_parser("set-password", help="Set the admin password (cmd 59).")
-    sp.add_argument("new_password", help="The new password to set.")
+    new_pw_help = ("The new password. Omit it to be prompted (preferred: an "
+                   "argument is visible in shell history and the process list).")
+    https_only_help = ("Never fall back to plain HTTP for the password change "
+                       "(HTTP sends the password unencrypted).")
+
+    sp = sub.add_parser("set-password", help="Set the admin password (over the web CGI).")
+    sp.add_argument("new_password", nargs="?", default=None, help=new_pw_help)
+    sp.add_argument("--https-only", action="store_true", help=https_only_help)
     sp.add_argument("--user-level", type=int, default=1, help="1=admin (default), 0=guest")
 
     en = sub.add_parser("enable", help="Enable service ports (cmd 36).")
@@ -469,7 +563,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     ini = sub.add_parser("init", help="All-in-one: set password then enable ports.")
-    ini.add_argument("new_password", help="The new admin password to set.")
+    ini.add_argument("new_password", nargs="?", default=None, help=new_pw_help)
+    ini.add_argument("--https-only", action="store_true", help=https_only_help)
     ini.add_argument("--user-level", type=int, default=1, help="1=admin (default), 0=guest")
     ini.add_argument(
         "--ports", nargs="+", default=["http", "https", "rtsp", "onvif"],
@@ -489,9 +584,15 @@ _VALUE_OPTS = {"-u", "--username", "-p", "--password", "--port"}
 
 
 def _inject_env_ip(argv: list[str]) -> list[str]:
-    """If the IP positional is omitted (first positional is a subcommand), splice
-    REOLINK_IP in before it so `baichuan_init.py set-password X` works from .env.
+    """Put the IP positional directly before the subcommand.
+
+    * If the IP is omitted (first positional is a subcommand), splice REOLINK_IP
+      in so `baichuan_init.py set-password` works from .env.
+    * If global options sit between the IP and the subcommand
+      (`IP --ask-password enable`), move the IP next to the subcommand: argparse
+      on recent Pythons otherwise fails to match the optional IP positional.
     """
+    ip_idx = None
     i = 0
     while i < len(argv):
         tok = argv[i]
@@ -501,11 +602,16 @@ def _inject_env_ip(argv: list[str]) -> list[str]:
         if tok.startswith("-"):
             i += 1
             continue
-        if tok in COMMANDS:  # first positional is a command => IP was omitted
-            ip = os.environ.get("REOLINK_IP")
-            if ip:
-                return argv[:i] + [ip] + argv[i:]
-        break  # first positional is the IP (or unknown); leave argv as-is
+        if tok in COMMANDS:
+            if ip_idx is None:  # first positional is a command => IP was omitted
+                ip = os.environ.get("REOLINK_IP")
+                return argv[:i] + [ip] + argv[i:] if ip else argv
+            head = argv[:ip_idx] + argv[ip_idx + 1:i]
+            return head + [argv[ip_idx]] + argv[i:]
+        if ip_idx is not None:
+            break  # two positionals before any command: let argparse report it
+        ip_idx = i
+        i += 1
     return argv
 
 
@@ -518,6 +624,8 @@ def main() -> None:
         sys.exit(2)
     setup_logging(args.verbose)
     show_banner()
+    if args.ask_password:
+        args.password = getpass.getpass(f"Current password for '{args.username}': ")
 
     handlers = {
         "probe": cmd_probe,

@@ -12,6 +12,8 @@ Recognised keys (see ``.env.sample``):
 """
 
 import os
+import stat
+import sys
 
 ENV_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
 
@@ -20,6 +22,22 @@ def load_env(path: str = ENV_PATH) -> None:
     """Populate os.environ from `path` if it exists (does not override existing)."""
     if not os.path.exists(path):
         return
+    values = _parse(path)
+    if values.get("REOLINK_PASSWORD") and os.name == "posix":
+        mode = stat.S_IMODE(os.stat(path).st_mode)
+        if mode & (stat.S_IRWXG | stat.S_IRWXO):
+            print(
+                f"WARNING: {path} holds a password but is accessible to other "
+                f"users (mode {mode:04o}). Run: chmod 600 {path}",
+                file=sys.stderr,
+            )
+    for key, val in values.items():
+        os.environ.setdefault(key, val)
+
+
+def _parse(path: str) -> dict[str, str]:
+    """Return the KEY=VALUE pairs found in `path`."""
+    values: dict[str, str] = {}
     with open(path, encoding="utf-8") as fh:
         for raw in fh:
             line = raw.strip()
@@ -31,4 +49,5 @@ def load_env(path: str = ENV_PATH) -> None:
             if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
                 val = val[1:-1]
             if key:
-                os.environ.setdefault(key, val)
+                values[key] = val
+    return values
