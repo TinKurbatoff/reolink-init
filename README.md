@@ -106,6 +106,7 @@ Port choices: `http https rtmp rtsp onvif`. After HTTP is enabled, the camera's 
 ```bash
 python baichuan_init.py 192.168.1.60 set-password               # prompts twice
 python baichuan_init.py 192.168.1.60 set-password --https-only  # never use plain HTTP
+python baichuan_init.py 192.168.1.60 set-password --baichuan-only  # no web server: use cmd 59
 ```
 
 The new password is prompted for (twice) so it stays out of shell history and the
@@ -118,8 +119,19 @@ The camera's certificate is self-signed and is not verified, so HTTPS protects t
 password from passive sniffing but not from an active man-in-the-middle. If the HTTPS
 port does not come up, the tool warns and falls back to plain HTTP, which sends the
 password unencrypted; `--https-only` makes it stop instead.
-The pure-Baichuan **cmd 59** user-write is a **silent no-op** on tested firmware (the camera returns `rspCode 200` but the
-password does not change), so it is not used here anymore; its payload remains in `build_set_password_xml()` for experimentation via the `raw` subcommand.
+**Cameras without a web server.** Some firmware (seen on the NVR-kit **B1200**,
+`v3.1.0.5036`) accepts cmd 36 and reads back HTTP/HTTPS as enabled, but never listens on
+80/443, even after a reboot. Such cameras report `rtsp`, `onvif` and `rtmp` as `0` in
+their capability block (cmd 199); the tool checks this first and stops with a clear
+message instead of waiting for ports that will not open. For these, `--baichuan-only`
+skips the web CGI and sets the password with the Baichuan **cmd 59** user write, then
+confirms it with a fresh login using the new password.
+
+The cmd 59 body mirrors the `<User>` element the camera returns for cmd 58, plus a plain
+`<password>` and `<userSetState>modify</userSetState>` (verified on the B1200). Without
+`userSetState` the camera returns `rspCode 200` but the password does not change; that is
+the "silent no-op" earlier versions of this tool ran into. After a rejected login the
+camera resets new connections for a few seconds, so the tool retries.
 
 A `ModifyUser` with a plain `password` field is likewise accepted (rspCode 200) but silently ignored — the change **must** use `newPassword`+`oldPassword`.
 
@@ -128,11 +140,14 @@ A `ModifyUser` with a plain `password` field is likewise accepted (rspCode 200) 
 ```bash
 python baichuan_init.py 192.168.1.60 init               # prompts twice
 python baichuan_init.py 192.168.1.60 init --https-only
+python baichuan_init.py 192.168.1.60 init --baichuan-only  # camera without a web server
 ```
 
 Enables HTTPS, sets the password over it (verified, same prompt and HTTP fallback rules as
 `set-password`), then re-logs in via Baichuan with the new password, and enables the
-default service ports. The password is never printed.
+default service ports. The password is never printed. With `--baichuan-only` the
+password is set over cmd 59 instead (see above), and ports the camera reports as
+unsupported are skipped.
 
 ### `raw` — send an arbitrary command (for further experimentation)
 
@@ -240,7 +255,7 @@ Proprietary TCP/UDP protocol on port **9000**. The reference impl is `reolink_ai
 - **Login**: legacy header-only request fetches a `nonce`; the modern login then sends
   MD5-hashed `username+nonce` / `password+nonce`.
 - **Command IDs used here**: `1` login, `2` logout, `36` enable ports (ServerPort write),
-  `37` read ports, `58` read users, `59` write user/password *(unverified)*, `80` version info.
+  `37` read ports, `58` read users, `59` write user/password *(verified on B1200)*, `80` version info, `199` capabilities.
 
 ## Safety
 
