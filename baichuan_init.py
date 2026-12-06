@@ -590,8 +590,16 @@ async def cmd_init(args) -> None:
     try:
         await _login(host2, args.username, new_password)
         support = await _get_support(host2)
-        logger.info(f"Enabling ports: {', '.join(args.ports)}")
-        await _enable_ports(host2, args.ports, support)
+        ports = args.ports
+        if args.baichuan_only:
+            # No web server to serve them: leave the web ports as they are.
+            web = [name for name in ports if name in WEB_PORTS]
+            if web:
+                logger.info(f"--baichuan-only: not enabling {', '.join(web)}")
+                ports = [name for name in ports if name not in WEB_PORTS]
+        if ports:
+            logger.info(f"Enabling ports: {', '.join(ports)}")
+            await _enable_ports(host2, ports, support)
         _print_port_state(await host2.baichuan.get_ports())
         if _lacks_web_server(support):
             next_step = ("This camera has no web server, RTSP or ONVIF: it is "
@@ -704,7 +712,8 @@ def build_parser() -> argparse.ArgumentParser:
     ini.add_argument("--user-level", type=int, default=1, help=user_level_help)
     ini.add_argument(
         "--ports", nargs="+", default=["http", "https", "rtsp", "onvif"],
-        help="Ports to enable after setting the password.",
+        help="Ports to enable after setting the password. http and https "
+             "are left alone with --baichuan-only.",
     )
 
     rw = sub.add_parser("raw", help="Send an arbitrary cmd_id with an XML body file.")

@@ -146,8 +146,8 @@ python baichuan_init.py 192.168.1.60 init --baichuan-only  # camera without a we
 Enables HTTPS, sets the password over it (verified, same prompt and HTTP fallback rules as
 `set-password`), then re-logs in via Baichuan with the new password, and enables the
 default service ports. The password is never printed. With `--baichuan-only` the
-password is set over cmd 59 instead (see above), and ports the camera reports as
-unsupported are skipped.
+password is set over cmd 59 instead (see above), `http`/`https` are not enabled, and
+ports the camera reports as unsupported are skipped.
 
 ### `raw` — send an arbitrary command (for further experimentation)
 
