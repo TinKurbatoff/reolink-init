@@ -27,11 +27,15 @@ class ReolinkAPIError(Exception):
 
 
 class ReolinkCamera:
-    def __init__(self, ip, username, password, timeout=8):
+    def __init__(self, ip, username, password, timeout=8, schemes=("https", "http")):
         self.ip = ip
         self.username = username
         self.password = password
         self.timeout = timeout
+        # Tried in order. HTTPS first: the camera's certificate is self-signed
+        # (so it is not verified), but the password is at least not sent in
+        # cleartext. Pass schemes=("https",) to refuse the plain-HTTP fallback.
+        self.schemes = tuple(schemes)
         self.base_url = None
         self.token = None
 
@@ -100,7 +104,7 @@ class ReolinkCamera:
     def _login_candidates(self):
         return [
             f"{scheme}://{self.ip}{path}"
-            for scheme in ("https", "http")
+            for scheme in self.schemes
             for path in COMMON_API_PATHS
         ]
 
@@ -149,6 +153,11 @@ class ReolinkCamera:
                 last_error = f"{base_url}: {exc}"
 
         raise ReolinkAPIError(f"Could not log in. Last error: {last_error}")
+
+    @property
+    def encrypted(self):
+        """True if the active session runs over HTTPS."""
+        return bool(self.base_url) and self.base_url.startswith("https://")
 
     @staticmethod
     def _extract_token(data):
@@ -234,8 +243,13 @@ class ReolinkCamera:
         return result
 
     def _verify_password(self, password):
-        """Return True if a fresh login with `password` succeeds."""
-        for base_url in self._login_candidates():
+        """Return True if a fresh login with `password` succeeds.
+
+        Only the endpoint the session already uses is tried, so the new
+        password is never retried over plain HTTP after an HTTPS session.
+        """
+        candidates = [self.base_url] if self.base_url else self._login_candidates()
+        for base_url in candidates:
             try:
                 status, data = self._post_raw(
                     base_url,
@@ -294,14 +308,21 @@ class ReolinkCamera:
 
         return results
 
-    def print_rtsp_urls(self):
-        password_encoded = urllib.parse.quote(self.password, safe="")
+    def print_rtsp_urls(self, show_password=False):
+        # The password is left out unless explicitly requested, so it does not
+        # end up in terminal scrollback or logs.
+        if show_password:
+            password_encoded = urllib.parse.quote(self.password, safe="")
+        else:
+            password_encoded = "<password>"
         username_encoded = urllib.parse.quote(self.username, safe="")
 
         print()
         print("Local RTSP URLs:")
         print(f"  Main stream: rtsp://{username_encoded}:{password_encoded}" f"@{self.ip}:554/Preview_01_main")
         print(f"  Sub stream:  rtsp://{username_encoded}:{password_encoded}" f"@{self.ip}:554/Preview_01_sub")
+        if not show_password:
+            print("  (substitute your URL-encoded password, or add --show-password)")
 
 
 def pretty_print(title, data):
@@ -335,7 +356,8 @@ def main():
         "--password",
         default=os.environ.get("REOLINK_PASSWORD"),
         help="Camera admin password. Defaults to REOLINK_PASSWORD from .env; "
-             "if neither is set you will be prompted.",
+             "if neither is set you will be prompted (preferred: a password "
+             "given here is visible in shell history and the process list).",
     )
 
     parser.add_argument(
@@ -345,7 +367,8 @@ def main():
 
     parser.add_argument(
         "--wifi-password",
-        help="Wi-Fi password. If omitted and --ssid is used, you will be prompted.",
+        help="Wi-Fi password. If omitted and --ssid is used, you will be prompted "
+             "(preferred: keeps it out of shell history and the process list).",
     )
 
     parser.add_argument(
@@ -374,7 +397,8 @@ def main():
 
     parser.add_argument(
         "--new-password",
-        help="New admin password for --set-admin-password. If omitted, you will be prompted.",
+        help="New admin password for --set-admin-password. If omitted, you will be "
+             "prompted (preferred: keeps it out of shell history and the process list).",
     )
 
     parser.add_argument(
@@ -386,7 +410,20 @@ def main():
     parser.add_argument(
         "--print-rtsp",
         action="store_true",
-        help="Print local RTSP URLs.",
+        help="Print local RTSP URLs (password shown as a placeholder).",
+    )
+
+    parser.add_argument(
+        "--show-password",
+        action="store_true",
+        help="With --print-rtsp, embed the real password in the printed URLs.",
+    )
+
+    parser.add_argument(
+        "--https-only",
+        action="store_true",
+        help="Never fall back to plain HTTP (which sends passwords unencrypted). "
+             "Requires the HTTPS port: baichuan_init.py enable --ports https",
     )
 
     parser.add_argument(
@@ -415,11 +452,19 @@ def main():
         username=args.username,
         password=camera_password,
         timeout=args.timeout,
+        schemes=("https",) if args.https_only else ("https", "http"),
     )
 
     try:
         base_url, _token = cam.login()
         print(f"Logged in successfully via: {base_url}")
+        if not cam.encrypted:
+            print(
+                "WARNING: HTTPS was not available, so this session uses plain HTTP: "
+                "passwords are sent unencrypted on the network. Enable HTTPS with "
+                "'baichuan_init.py enable --ports https' and pass --https-only.",
+                file=sys.stderr,
+            )
 
         if args.set_admin_password:
             new_password = args.new_password
@@ -475,7 +520,7 @@ def main():
             )
 
         if args.print_rtsp:
-            cam.print_rtsp_urls()
+            cam.print_rtsp_urls(show_password=args.show_password)
 
     except Exception as exc:
         print()
