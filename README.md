@@ -158,6 +158,9 @@ python baichuan_init.py 192.168.1.60 -P raw --cmd-id 59 --body-file mybody.xml
 
 Useful for replaying a body reconstructed from a packet capture.
 
+Careful with cmd 59: a `<userSetState>modify</userSetState>` write without a
+`<password>` element blanks that user's password (seen on the B1200).
+
 ---
 
 ## `reolink_wifi_setup.py` — configure over HTTP

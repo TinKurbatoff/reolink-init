@@ -28,6 +28,7 @@ the neolink Wireshark dissector:
     cmd_id 59   <UserList> (write)     -> add/modify user+password  <-- the one
     cmd_id 80   <VersionInfo>          -> device/firmware info       piece not in
                                                                      reolink_aio
+    cmd_id 199  <Support>              -> capability flags (rtsp/onvif/rtmp/...)
 
 reolink_aio already implements cmd 1/2/36/37/58/80. The ONLY thing it lacks is
 the cmd_id 59 user write, so that XML is the single reverse-engineered payload
@@ -53,6 +54,10 @@ Usage
     # Or do 2+3 in one shot:
     python baichuan_init.py 192.168.1.60 init
 
+    # Camera without a web server (80/443 never open): set the password
+    # over Baichuan instead.
+    python baichuan_init.py 192.168.1.60 init --baichuan-only
+
     # Escape hatch: send an arbitrary cmd_id with an XML body read from a file
     # (e.g. reconstructed from a packet capture).
     python baichuan_init.py 192.168.1.60 --ask-password raw --cmd-id 59 \
@@ -67,9 +72,11 @@ Notes
 * Passwords can still be given on the command line (-p, or as the argument to
   set-password/init) for scripting, but they are then visible in shell history
   and the process list. Prefer the prompts or REOLINK_PASSWORD in .env.
-* The password change goes over HTTPS when the camera offers it (self-signed
-  certificate, so unauthenticated but encrypted); plain HTTP is only a fallback
-  and can be refused with --https-only.
+* By default the password change goes over the web CGI: HTTPS when the camera
+  offers it (self-signed certificate, so unauthenticated but encrypted); plain
+  HTTP is only a fallback and can be refused with --https-only.
+* With --baichuan-only the password is written with cmd 59 instead, for
+  cameras that have no web server.
 * Sending a wrong command is safe: the camera replies with an error code, it
   does not brick. This script never writes firmware.
 * Do this on an isolated VLAN with the camera blocked from the internet.
@@ -190,6 +197,9 @@ def build_set_password_xml(username: str, new_password: str, user_level: int = 1
     `<oldPassword>`/`<newPassword>` (those are the HTTP `ModifyUser` CGI's field
     names, not Baichuan's). The old password is not sent: the logged-in session
     is the authorization.
+
+    A `modify` write WITHOUT a `<password>` element blanks the password (seen on
+    the B1200), so keep the element when experimenting with `raw`.
     """
     username = xml_escape(username)
     new_password = xml_escape(new_password)
@@ -297,9 +307,9 @@ async def _set_password(host: Host, username: str, new_password: str,
 
 # cmd_id for the <Support> capability block.
 CMD_SUPPORT = 199
-# Streaming capabilities in <Support>. Firmware that reports all of them as 0
-# (NVR-kit cameras such as the B1200) has no web server either: cmd 36 is
-# accepted and cmd 37 reads back "enabled", but 80/443 never listen.
+# Streaming capabilities in <Support>. All of them 0 is taken to mean the
+# firmware has no web server either. Seen on one camera, an NVR-kit B1200:
+# cmd 36 is accepted and cmd 37 reads back "enabled", but 80/443 never listen.
 STREAM_FLAGS = ("rtsp", "onvif", "rtmp")
 
 NO_WEB_HINT = (
@@ -669,15 +679,17 @@ def build_parser() -> argparse.ArgumentParser:
     https_only_help = ("Never fall back to plain HTTP for the password change "
                        "(HTTP sends the password unencrypted).")
 
+    user_level_help = ("userLevel written by --baichuan-only: 1=admin (default), "
+                       "0=guest. Ignored on the web path.")
     bc_only_help = ("Set the password over Baichuan (cmd 59) instead of the web "
                     "CGI, for cameras without a web server. The result is "
                     "checked by logging back in.")
 
-    sp = sub.add_parser("set-password", help="Set the admin password (over the web CGI).")
+    sp = sub.add_parser("set-password", help="Set the admin password (web CGI, or cmd 59 with --baichuan-only).")
     sp.add_argument("new_password", nargs="?", default=None, help=new_pw_help)
     sp.add_argument("--https-only", action="store_true", help=https_only_help)
     sp.add_argument("--baichuan-only", action="store_true", help=bc_only_help)
-    sp.add_argument("--user-level", type=int, default=1, help="1=admin (default), 0=guest")
+    sp.add_argument("--user-level", type=int, default=1, help=user_level_help)
 
     en = sub.add_parser("enable", help="Enable service ports (cmd 36).")
     en.add_argument(
@@ -689,7 +701,7 @@ def build_parser() -> argparse.ArgumentParser:
     ini.add_argument("new_password", nargs="?", default=None, help=new_pw_help)
     ini.add_argument("--https-only", action="store_true", help=https_only_help)
     ini.add_argument("--baichuan-only", action="store_true", help=bc_only_help)
-    ini.add_argument("--user-level", type=int, default=1, help="1=admin (default), 0=guest")
+    ini.add_argument("--user-level", type=int, default=1, help=user_level_help)
     ini.add_argument(
         "--ports", nargs="+", default=["http", "https", "rtsp", "onvif"],
         help="Ports to enable after setting the password.",
